@@ -17,7 +17,7 @@ Run:  python story_video_bot_v3.py kids_en      (or kids_hi / village_hi / all)
 Optional: TOPIC="your idea"  MODE=story|rhyme (kids channels)
 Output: output/<date>/<channel>/video.mp4, short.mp4, thumbnail.jpg, info.txt
 """
-import os, sys, json, time, asyncio, datetime, random, urllib.parse
+import os, sys, json, time, asyncio, datetime, random, shutil, urllib.parse
 import requests
 import edge_tts
 from moviepy.editor import (ImageClip, AudioFileClip, CompositeVideoClip, ColorClip,
@@ -25,7 +25,7 @@ from moviepy.editor import (ImageClip, AudioFileClip, CompositeVideoClip, ColorC
 from moviepy.video.fx.all import crop
 import village_art as art
 
-MODELS = ["gemini-flash-latest", "gemini-3.5-flash", "gemini-2.5-flash"]  # tried in order
+MODELS = ["gemini-flash-latest", "gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"]  # tried in order
 KIDS_STYLE = ("cute colorful 3D cartoon style for children, soft bright lighting, "
               "friendly smiling characters, main subject centered, no text")
 
@@ -77,7 +77,7 @@ def gemini(prompt):
     last = None
     for model in MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-        for _ in range(3):
+        for attempt in range(5):
             r = requests.post(url, json=body, timeout=180)
             if r.ok:
                 text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
@@ -86,7 +86,7 @@ def gemini(prompt):
             print(f"Gemini {model} error {r.status_code}: {r.text[:200]}")
             if r.status_code == 404:   # model name not available -> try next model
                 break
-            time.sleep(20)
+            time.sleep(30 * (attempt + 1))   # busy/quota: wait longer each time
     raise RuntimeError(f"Gemini failed: {last.status_code} {last.text[:300]}")
 
 
@@ -112,30 +112,38 @@ async def _tts(text, voice, path, rate, pitch):
     await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(path)
 
 
-def tts(text, voice, path, rate="+0%", pitch="+0Hz"):
-    for i in range(4):
-        try:
-            asyncio.run(_tts(text, voice, path, rate, pitch))
-            return
-        except Exception:
-            time.sleep(3 * (i + 1))
+def tts(text, voice, path, rate="+0%", pitch="+0Hz", fallback=None):
+    for v in [voice] + ([fallback] if fallback and fallback != voice else []):
+        for i in range(3):
+            try:
+                asyncio.run(_tts(text, v, path, rate, pitch))
+                return
+            except Exception:
+                time.sleep(3 * (i + 1))
+        print(f"  voice {v} failed, trying fallback")
     raise RuntimeError("TTS failed for: " + text[:40])
 
 
 def make_image(prompt, path, seed):
-    url = ("https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt) +
-           f"?width=1280&height=720&nologo=true&seed={seed}")
+    """Returns True if saved. Free Pollinations allows ~1 image per 15 s without a key."""
+    key = os.environ.get("POLLINATIONS_API_KEY", "")
+    q = urllib.parse.quote(prompt)
+    if key:
+        url = f"https://gen.pollinations.ai/image/{q}?width=1280&height=720&seed={seed}&key={key}"
+    else:
+        url = f"https://image.pollinations.ai/prompt/{q}?width=1280&height=720&nologo=true&seed={seed}"
     for i in range(6):
         try:
-            r = requests.get(url, timeout=120)
+            r = requests.get(url, timeout=180)
             if r.ok and len(r.content) > 5000:
                 with open(path, "wb") as f:
                     f.write(r.content)
-                return
-        except requests.RequestException:
-            pass
-        time.sleep(10 * (i + 1))
-    raise RuntimeError("Image failed: " + prompt[:50])
+                return True
+            print(f"  image try {i + 1}: HTTP {r.status_code} {r.text[:120]!r}")
+        except requests.RequestException as e:
+            print(f"  image try {i + 1}: {e}")
+        time.sleep(min(20 * (i + 1), 60))
+    return False
 
 
 def assemble(images, audio_lists, outdir, repeat=1, short_mode="crop"):
@@ -144,8 +152,7 @@ def assemble(images, audio_lists, outdir, repeat=1, short_mode="crop"):
     for img, files in zip(images, audio_lists):
         audio = concatenate_audioclips([AudioFileClip(f) for f in files])
         d = audio.duration + 0.5
-        zoom = (ImageClip(img).set_duration(d)
-                .resize(lambda t, d=d: 1 + 0.06 * t / d).set_position("center"))
+        zoom = ImageClip(img).set_duration(d).set_position("center")   # still picture, no movement
         clips.append(CompositeVideoClip([zoom], size=(1280, 720)).set_audio(audio))
 
     first = concatenate_videoclips(clips[:5])
@@ -156,10 +163,10 @@ def assemble(images, audio_lists, outdir, repeat=1, short_mode="crop"):
         fg = first.resize(width=1080).set_position("center")
         short = CompositeVideoClip([bg, fg], size=(1080, 1920)).set_audio(first.audio)
     short.write_videofile(os.path.join(outdir, "short.mp4"), fps=24, preset="veryfast",
-                          threads=2, logger=None)
+                          threads=2, audio_codec="aac", logger=None)
     full = concatenate_videoclips(clips * repeat)
     full.write_videofile(os.path.join(outdir, "video.mp4"), fps=24, preset="veryfast",
-                         threads=2, logger=None)
+                         threads=2, audio_codec="aac", logger=None)
 
 
 def write_info(out, story, extra=""):
@@ -206,9 +213,13 @@ def run_kids(name):
     images = []
     for i, s in enumerate(story["scenes"]):
         p = os.path.join(out, "images", f"{i:02d}.jpg")
-        make_image(f"{story['character']}. {s['image']}. {KIDS_STYLE}", p, seed=i + 1)
+        ok = make_image(f"{story['character']}. {s['image']}. {KIDS_STYLE}", p, seed=i + 1)
+        if not ok:
+            if not images:
+                raise RuntimeError("Image service refused all tries - see log above")
+            shutil.copy(images[-1], p)   # reuse previous picture so the run still finishes
         images.append(p)
-        time.sleep(3)
+        time.sleep(2 if os.environ.get("POLLINATIONS_API_KEY") else 16)
     with open(images[0], "rb") as a, open(os.path.join(out, "thumbnail.jpg"), "wb") as b:
         b.write(a.read())
 
@@ -288,16 +299,42 @@ def clean_village(story, cast):
     return scenes
 
 
-PITCH = {("m", "child"): 30, ("m", "young"): 6, ("m", "middle"): -2, ("m", "old"): -14,
-         ("f", "child"): 22, ("f", "young"): 0, ("f", "middle"): -4, ("f", "old"): -10}
+AGE_PITCH = {("m", "child"): 28, ("m", "young"): 6, ("m", "middle"): -2, ("m", "old"): -14,
+             ("f", "child"): 22, ("f", "young"): 0, ("f", "middle"): -4, ("f", "old"): -10}
+AGE_RATE = {"child": 8, "young": 0, "middle": -3, "old": -12}
+PITCH_STEPS = [0, -14, 14, -7, 7, -20, 20]
+BASE = {"m": "hi-IN-MadhurNeural", "f": "hi-IN-SwaraNeural"}
 
 
-def village_voice(who, cast):
-    if who == "narrator":
-        return "hi-IN-MadhurNeural", "-6Hz"
-    c = cast[who]
-    voice = "hi-IN-MadhurNeural" if c["gender"] == "m" else "hi-IN-SwaraNeural"
-    return voice, f"{PITCH[(c['gender'], c['age'])]:+d}Hz"
+def voice_pool():
+    """Hindi voices + multilingual voices (they can read Hindi too), found at run time."""
+    pool = {"m": [], "f": []}
+    try:
+        for v in asyncio.run(edge_tts.list_voices()):
+            if v["Locale"] == "hi-IN" or "Multilingual" in v["ShortName"]:
+                pool["m" if v["Gender"] == "Male" else "f"].append(v["ShortName"])
+    except Exception as e:
+        print("  could not list voices:", e)
+    for g in ("m", "f"):
+        if BASE[g] in pool[g]:
+            pool[g].remove(BASE[g])
+        pool[g].append(BASE[g])        # base voice goes last (male base is kept for the narrator)
+    return pool
+
+
+def assign_voices(cast):
+    """Every character gets his/her OWN voice for the whole video. Narrator = Madhur."""
+    pool = voice_pool()
+    used = {"m": 0, "f": 0}
+    vmap = {"narrator": dict(voice=BASE["m"], rate="+0%", pitch="-6Hz", fallback=BASE["m"])}
+    for cid, c in cast.items():
+        g = c["gender"]
+        n = used[g]
+        used[g] += 1
+        voice = pool[g][n % len(pool[g])]
+        pitch = AGE_PITCH[(g, c["age"])] + (PITCH_STEPS[n // len(pool[g])] if n >= len(pool[g]) else 0)
+        vmap[cid] = dict(voice=voice, rate=f"{AGE_RATE[c['age']]:+d}%", pitch=f"{pitch:+d}Hz", fallback=BASE[g])
+    return vmap
 
 
 def run_village(name):
@@ -325,25 +362,30 @@ def run_village(name):
         b.write(a.read())
 
     print(f"[{name}] voices...")
+    vmap = assign_voices(cast)
     audio_lists = []
     for i, sc in enumerate(scenes):
         files = []
         for j, ln in enumerate(sc["lines"]):
             ap = os.path.join(out, f"a{i}_{j}.mp3")
-            voice, pitch = village_voice(ln["who"], cast)
-            tts(ln["text"], voice, ap, pitch=pitch)
+            v = vmap[ln["who"]]
+            tts(ln["text"], v["voice"], ap, rate=v["rate"], pitch=v["pitch"], fallback=v["fallback"])
             files.append(ap)
         audio_lists.append(files)
 
     print(f"[{name}] building video...")
     assemble(images, audio_lists, out, short_mode="letterbox")
-    cast_txt = "\nCAST THIS VIDEO:\n" + "\n".join(f"{c['name']} = face {c['id']}" for c in cast.values())
+    cast_txt = "\nCAST THIS VIDEO:\n" + "\n".join(f"{c['name']} = face {c['id']}, voice {vmap[c['id']]['voice']} {vmap[c['id']]['pitch']}" for c in cast.values())
     write_info(out, story, cast_txt)
     save_history(name, story["title"])
     print(f"[{name}] done ->", out)
 
 
 def run_channel(name):
+    if name == "kids_en":   # animated soft-3D baby animals (kids3d.py + kids3d_pipeline.py)
+        import kids3d_pipeline
+        return kids3d_pipeline.run(name, dict(gemini=gemini, tts=tts, load_history=load_history,
+                                              save_history=save_history, avoid_text=avoid_text))
     (run_village if CHANNELS[name]["kind"] == "village" else run_kids)(name)
 
 
