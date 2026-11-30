@@ -74,20 +74,32 @@ def gemini(prompt):
     key = os.environ["GEMINI_API_KEY"]
     body = {"contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseMimeType": "application/json"}}
-    last = None
-    for model in MODELS:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-        for attempt in range(5):
-            r = requests.post(url, json=body, timeout=180)
+    dead, last = set(), "no attempt"
+    for rnd in range(4):                      # go round all models up to 4 times
+        for model in MODELS:
+            if model in dead:
+                continue
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+            try:
+                r = requests.post(url, json=body, timeout=150)
+            except requests.RequestException as e:      # timeout / network problem
+                last = f"{model}: {type(e).__name__}"
+                print("Gemini", last)
+                continue
             if r.ok:
-                text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-                return json.loads(text)
-            last = r
-            print(f"Gemini {model} error {r.status_code}: {r.text[:200]}")
-            if r.status_code == 404:   # model name not available -> try next model
-                break
-            time.sleep(30 * (attempt + 1))   # busy/quota: wait longer each time
-    raise RuntimeError(f"Gemini failed: {last.status_code} {last.text[:300]}")
+                try:
+                    text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    return json.loads(text)
+                except Exception as e:
+                    last = f"{model}: bad reply {type(e).__name__}"
+                    print("Gemini", last)
+                    continue
+            last = f"{model}: HTTP {r.status_code}"
+            print(f"Gemini {model} error {r.status_code}: {r.text[:150]}")
+            if r.status_code == 404:              # model name not available
+                dead.add(model)
+        time.sleep(30 * (rnd + 1))                # busy: wait a bit, then try again
+    raise RuntimeError("Gemini failed: " + last)
 
 
 def load_history(name):
